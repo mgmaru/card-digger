@@ -90,6 +90,11 @@ def seller_shelf_key(seller_id: str) -> str:
     return f"seller-shelf:{seller_id}"
 
 
+def item_key(item_id: str) -> str:
+    """What makes two looks at one listing the same request."""
+    return f"item:{item_id}"
+
+
 class MarketplaceAccess:
     """One per application. Nothing here may be rebuilt per request.
 

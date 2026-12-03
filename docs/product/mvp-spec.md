@@ -3,7 +3,7 @@
 ## 文書ステータス
 
 - 決定日: **2026-08-30**
-- 最終更新日: **2026-09-05**（状態Filter、「非アクティブ」、安全停止からの回復条件）
+- 最終更新日: **2026-12-03**（`GET /api/items/{itemId}`を追加。画面の変更は2026-09-05の状態Filter、「非アクティブ」、安全停止からの回復条件が最後）
 - ステータス: **MVPの3画面の正本。**Phase 1はクローズしたが、**この3画面への変更はここへ書く**
 - 前提: [Mercari Adapter実装仕様](../phase-0/phase-0-f-adapter-spec.md)
 - Auction対応Gate: [Auction情報の追加検証計画](../phase-0/phase-0-f-auction-validation.md)。**[実測結果](../../poc/mercapi/auction-result.md)で合格**
@@ -1220,7 +1220,51 @@ Processの稼働と、**いま再起動すると失われるもの**を返す。
 **「デプロイしてよいか」はここで判定しない。**CIが成功したかなど、Processが知らない条件もあるため、判定はデプロイの側が持つ。
 画面はこの2つを読まない。
 
-商品詳細EndpointはPhase 0-FのAdapter Contractには存在するが、MVP Frontendからは使用しない。
+### `GET /api/items/{itemId}`（2026-12-03追加）
+
+商品IDを指定して、**いまの1件**を返す。Mercariへの外部Requestは1回（商品詳細）で、ほかのEndpointと同じ
+約束（同時実行1、開始間隔2秒、安全停止）を通る。**MVP Frontendからは使用しない。**画面は増えていない。
+
+呼ぶのは、商品IDを既に持っている手元の道具である。運営者が自分のサイトに載せたカードの販売状況を確かめるために、
+[pokeca-sourcing-skills](https://github.com/mgmaru/pokeca-sourcing-skills)の`sitecheck.py`が、1件ずつ順に呼ぶ
+（依頼の出所: tcg-card-showcaseの`docs/listing-observations-setup.md`。この口を足すと決めたのは利用者、2026-12-03）。
+**呼ばれたときに1回読むだけで、Card Diggerは繰り返し見に行かず、結果も保存しない。**
+監視は[今やらないこと](../planning/todo.md#今やらないこと)のままである。
+
+Responseは`POST /api/search`の`items[]`の1件と同じ形（`ItemResponse`）で、`CollectionMeta`は付かない。
+収集ではなく1回の問い合わせなので、途中まで取れた、という状態が無い。
+
+```json
+{
+  "id": "m12345678901",
+  "title": "…",
+  "priceYen": 24750,
+  "url": "https://jp.mercari.com/item/m12345678901",
+  "imageUrls": ["…"],
+  "createdAt": "2026-11-20T01:02:03Z",
+  "updatedAt": "2026-12-01T10:00:00Z",
+  "listingStatus": "on_sale",
+  "saleFormat": "fixed_price",
+  "sellerId": "100000001",
+  "itemCondition": { "id": "2", "name": "未使用に近い" }
+}
+```
+
+- **売り切れは200で返る。**`listingStatus`が`sold_out`（取引中は`trading`）になる。Mercariが知らない値を返したときは
+  `unknown`で、これも200である
+- **商品が無いとき（消された出品など）は404。**売り切れと区別する。売れたのか、取り下げたのかは分からない
+
+```json
+{ "detail": { "code": "not_found_404", "operation": "item" } }
+```
+
+- **`saleFormat`が`auction`のとき、`priceYen`は出品価格ではない**（取得時点の現在価格。[§5.6](#56-商品card)）。
+  どう扱うかは呼ぶ側が決める
+- 読めなかったときのStatusは、SellerのProfileを読めなかったときと同じ規則である（下の表）。本体は上の形で、
+  分類Codeと操作だけを返す
+- 安全停止のあいだは、Mercariへ送らずに503と`Retry-After`を返す。本体は`{ "detail": { "code": "safety_stop" } }`
+- 空のID、空白を含むID、64文字を超えるIDはHTTP 422（`{ "code": "invalid_input", "field": "itemId" }`）。Mercariへ送らない
+- 同じIDへの問い合わせが重なったときは、実行中の1回に合流する（Cacheではない）
 
 ### HTTP Status規則
 
@@ -1229,7 +1273,7 @@ Processの稼働と、**いま再起動すると失われるもの**を返す。
 | 正常、0件、取得上限による打ち切り | 200 |
 | 1件以上取得後の外部Error・安全停止 | 200 + `partial=true` |
 | 入力Validation Error | 422 |
-| Sellerが存在しない | 404 |
+| Sellerが存在しない、商品が存在しない | 404 |
 | 取得0件でMercari側のRate Limit・安全停止 | 503 |
 | 取得0件でMercari側Timeout | 504 |
 | 取得0件でその他のMercari通信・Parse Error | 502 |

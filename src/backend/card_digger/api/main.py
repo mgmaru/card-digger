@@ -51,6 +51,7 @@ from card_digger.api.schemas import (
 )
 from card_digger.application.access import (
     MarketplaceAccess,
+    item_key,
     search_key,
     seller_evaluation_key,
     seller_key,
@@ -63,6 +64,11 @@ from card_digger.application.analyze_seller import (
 )
 from card_digger.application.collect_search import collect_search
 from card_digger.application.collection import SELLER_EVALUATION_LIMITS
+from card_digger.application.look_up_item import (
+    InvalidItemId,
+    clean_item_id,
+    look_up_item,
+)
 from card_digger.application.seller_breadth import seller_breadth
 from card_digger.application.seller_knowledge import seller_knowledge
 from card_digger.application.seller_lists import (
@@ -74,7 +80,11 @@ from card_digger.application.seller_lists import (
     unlist_seller,
 )
 from card_digger.domain.errors import ErrorCode, SellerListUnavailable
-from card_digger.domain.models import CollectionMeta, CollectionStopReason
+from card_digger.domain.models import (
+    CollectionError,
+    CollectionMeta,
+    CollectionStopReason,
+)
 from card_digger.domain.ports import Clock, MarketplacePort, SellerListPort, Sleeper
 
 
@@ -137,10 +147,20 @@ def _profile_failure(
     never made, so this is the one case where the endpoint has nothing at all
     to return.
     """
-    error = analysis.profile_error
+    return _lone_request_failure(analysis.profile_error, reaching_out)
+
+
+def _lone_request_failure(
+    error: CollectionError | None, reaching_out: MarketplaceAccess
+) -> HTTPException:
+    """The status for an answer that hung on one request, which failed.
+
+    A seller's profile and a single listing are both this: with the one
+    request gone there is nothing partial to return.
+    """
     if error is None:
-        # `analyze_seller` leaves the error unset for a safety stop, because
-        # no single request failed: the run refused to make one.
+        # Left unset for a safety stop, because no single request failed: the
+        # run refused to make one.
         headers: dict[str, str] = {}
         _say_when_to_come_back(headers, reaching_out)
         return HTTPException(
@@ -411,6 +431,38 @@ def create_app(
             meta=CollectionMetaResponse.of(collection.meta),
             found_count=collection.found_count,
         )
+
+    @app.get("/api/items/{item_id}", response_model=ItemResponse)
+    async def item(item_id: str) -> ItemResponse:
+        """One listing as it stands now. One request.
+
+        For a caller outside the screens that already holds the identifier and
+        asks whether the listing is still for sale. The same shape as one entry
+        of a search result.
+
+        404 means the marketplace has no such listing — deleted, usually. It
+        does not mean sold: a sold listing is a 200 that says `sold_out`.
+        """
+        try:
+            item_id = clean_item_id(item_id)
+        except InvalidItemId:
+            raise HTTPException(
+                status_code=422, detail={"code": "invalid_input", "field": "itemId"}
+            ) from None
+
+        lookup = await reaching_out.collect(
+            item_key(item_id),
+            lambda: look_up_item(
+                port,
+                item_id,
+                clock=now,
+                sleeper=wait,
+                gate=reaching_out.gate(),
+            ),
+        )
+        if lookup.item is None:
+            raise _lone_request_failure(lookup.error, reaching_out)
+        return ItemResponse.of(lookup.item)
 
     def _both_lists() -> SellerListsResponse:
         return SellerListsResponse(
